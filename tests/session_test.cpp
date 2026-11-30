@@ -268,10 +268,13 @@ TEST(DecompressionBombIsRefused) {
   // 150 KB of zeros packs to ~19 KB: fits on the wire, must not be unpacked.
   auto bomb = huffman::compress(std::vector<uint8_t>(150000, 0));
   CHECK(bomb.size() < 20000);
-  CHECK(detail::write_frame(p.a.socket(), bomb));
+  // Write from another thread: the frame is larger than the socket buffer on
+  // some systems (8 KiB for AF_UNIX on macOS).
+  std::thread writer([&] { detail::write_frame(p.a.socket(), bomb); });
   Bytes got;
   CHECK(!p.b.recv_frame(got));
   CHECK(p.b.error() == Error::Protocol);
+  writer.join();
 }
 
 TEST(WrongTypeKeepsConnectionOpen) {

@@ -73,5 +73,5 @@ build
 .DS_Store
 
 # install / consumer checks
-prefix/
-consumer/
+/prefix/
+/consumer/
