@@ -71,3 +71,7 @@ build
 .cache/
 .vscode
 .DS_Store
+
+# install / consumer checks
+prefix/
+consumer/

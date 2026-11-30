@@ -1,442 +1,364 @@
-#include "ionet/client.hpp"
-#include "ionet/server.hpp"
+#include "ionet/ionet.hpp"
+#include "test.hpp"
 
-#include <arpa/inet.h>
 #include <atomic>
-#include <cstdlib>
-#include <iostream>
-#include <netinet/in.h>
-#include <string>
-#include <sys/socket.h>
+#include <chrono>
 #include <thread>
-#include <unistd.h>
-#include <vector>
 
-int g_pass = 0;
-int g_fail = 0;
+using namespace ionet;
+using namespace std::chrono_literals;
 
-void Check(const char *name, bool ok) {
-  std::cout << (ok ? "[PASS] " : "[FAIL] ") << name << "\n";
-  ok ? ++g_pass : ++g_fail;
-}
-
-static uint16_t get_port(const Server &srv) {
-  sockaddr_in addr{};
-  socklen_t len = sizeof(addr);
-  getsockname(srv.server_fd, reinterpret_cast<sockaddr *>(&addr), &len);
-  return ntohs(addr.sin_port);
-}
+using Secure = EncryptedSession<CompressedSession<PlainSession>>;
 
 struct Packet {
   std::string text;
-  uint64_t id;
+  uint64_t id = 0;
   std::vector<int32_t> values;
-
   SERIALIZABLE(text, id, values)
-
-  bool operator==(const Packet &o) const {
-    return text == o.text && id == o.id && values == o.values;
-  }
+  bool operator==(const Packet &) const = default;
 };
 
-void TestPlainEchoRoundTrip() {
-  Server srv(0);
-  uint16_t port = get_port(srv);
+static Options opts() {
+  Options o;
+  o.handshake_timeout = 3s;
+  o.io_timeout = 10s;
+  return o;
+}
 
-  std::string server_received;
-  bool server_ok = false;
+/// Runs server.listen_loop on a background thread; stops it on destruction.
+template <typename S> struct Running {
+  Server<S> server;
+  std::thread thread;
 
-  std::thread server_thread([&] {
-    CommonSession sess = srv.accept_one();
-    if (sess.get_fd() < 0)
+  Running(typename Server<S>::Handler handler, Options o = opts(),
+          size_t max_connections = 1024)
+      : server(0, o, "127.0.0.1", max_connections),
+        thread([this, h = std::move(handler)] { server.listen_loop(h); }) {}
+
+  ~Running() {
+    server.stop();
+    thread.join();
+  }
+
+  uint16_t port() const { return server.port(); }
+};
+
+/// Echo handler: replies with the same Packet until the peer leaves.
+template <typename S> static void echo(S &s) {
+  Packet p;
+  while (s.recv(p)) {
+    if (!s.send(p)) {
       return;
+    }
+  }
+}
+
+template <typename S> static bool echo_roundtrip(uint16_t port, int messages) {
+  Client<S> c("127.0.0.1", port, opts());
+  for (int i = 0; i < messages; ++i) {
+    Packet out{"hello #" + std::to_string(i), uint64_t(i), {i, i + 1}}, in;
+    if (!c.send(out) || !c.recv(in) || !(in == out)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+TEST(EchoForEveryStack) {
+  {
+    Running<PlainSession> r(echo<PlainSession>);
+    CHECK(echo_roundtrip<PlainSession>(r.port(), 10));
+  }
+  {
+    Running<EncryptedSession<PlainSession>> r(echo<EncryptedSession<PlainSession>>);
+    CHECK(echo_roundtrip<EncryptedSession<PlainSession>>(r.port(), 10));
+  }
+  {
+    Running<Secure> r(echo<Secure>);
+    CHECK(echo_roundtrip<Secure>(r.port(), 10));
+  }
+}
+
+TEST(LargePayload) {
+  Running<Secure> r([](Secure &s) {
+    std::vector<uint8_t> data;
+    if (s.recv(data)) {
+      s.send(data);
+    }
+  });
+  Client<Secure> c("127.0.0.1", r.port(), opts());
+  std::vector<uint8_t> sent(1 << 20), got;
+  for (size_t i = 0; i < sent.size(); ++i) {
+    sent[i] = uint8_t((i * 7 + 13) & 0xff);
+  }
+  CHECK(c.send(sent));
+  CHECK(c.recv(got));
+  CHECK(got == sent);
+}
+
+TEST(ManyConcurrentClients) {
+  Running<Secure> r(echo<Secure>);
+  std::atomic<int> ok{0};
+  std::vector<std::thread> clients;
+  for (int i = 0; i < 16; ++i) {
+    clients.emplace_back([&] {
+      try {
+        ok += echo_roundtrip<Secure>(r.port(), 25);
+      } catch (...) {
+      }
+    });
+  }
+  for (auto &t : clients) {
+    t.join();
+  }
+  CHECK(ok == 16);
+}
+
+TEST(MismatchedClientIsRejected) {
+  Running<Secure> r(echo<Secure>);
+  bool threw = false;
+  try {
+    Client<PlainSession> c("127.0.0.1", r.port(), opts());
+  } catch (const HandshakeError &) {
+    threw = true;
+  }
+  CHECK(threw);
+  CHECK(echo_roundtrip<Secure>(r.port(), 3)); // server keeps working
+}
+
+static Socket raw_connect(uint16_t port) {
+  return Socket::connect("127.0.0.1", port, 3s);
+}
+
+TEST(SilentClientDoesNotBlockOthers) {
+  // v1 ran the handshake in the accept loop: one silent client froze it.
+  Running<Secure> r(echo<Secure>);
+  Socket silent = raw_connect(r.port());
+  std::this_thread::sleep_for(100ms);
+  auto start = std::chrono::steady_clock::now();
+  CHECK(echo_roundtrip<Secure>(r.port(), 3));
+  CHECK(std::chrono::steady_clock::now() - start < 2s);
+}
+
+TEST(HugeLengthPrefixDoesNotCrashServer) {
+  // v1 died with std::bad_alloc in the handler thread.
+  std::atomic<int> errors{0};
+  Running<PlainSession> r([&](PlainSession &s) {
     std::string msg;
-    if (!sess.recv(msg))
-      return;
-    server_received = msg;
-    server_ok = sess.send(static_cast<uint64_t>(msg.size()));
-    close(sess.get_fd());
+    while (s.recv(msg)) {
+      s.send(msg);
+    }
+    if (s.error() == Error::FrameTooLarge) {
+      ++errors;
+    }
   });
-
-  uint64_t reply = 0;
-  bool client_ok = false;
-  try {
-    Client client("127.0.0.1", port, false);
-    bool s = client.send(std::string("hello plain system"));
-    uint64_t len;
-    bool r = client.recv(len);
-    reply = len;
-    client_ok = s && r;
-  } catch (const std::exception &e) {
-    std::cerr << "client error: " << e.what() << "\n";
+  {
+    Socket s = raw_connect(r.port());
+    std::string hello = "IONET2:Plain";
+    detail::write_frame(s, ByteView(reinterpret_cast<const uint8_t *>(hello.data()),
+                                    hello.size()));
+    Bytes reply;
+    detail::read_frame(s, reply, 1024);
+    uint8_t hdr[4] = {0xff, 0xff, 0xff, 0xff};
+    s.send_all(hdr, 4);
+    uint8_t b;
+    s.recv_all(&b, 1); // returns when the server drops us
   }
-
-  server_thread.join();
-
-  Check("plain echo: round trip ok", client_ok && server_ok);
-  Check("plain echo: server received correct message",
-        server_received == "hello plain system");
-  Check("plain echo: client received correct length", reply == 18);
+  CHECK(errors == 1);
+  CHECK(echo_roundtrip<PlainSession>(r.port(), 1) == false); // Packet != string
+  Client<PlainSession> c("127.0.0.1", r.port(), opts());
+  std::string got;
+  CHECK(c.send(std::string("still alive")));
+  CHECK(c.recv(got));
+  CHECK(got == "still alive");
 }
 
-void TestEncryptedEchoRoundTrip() {
-  Server srv(0);
-  uint16_t port = get_port(srv);
-
-  std::string server_received;
-  bool server_ok = false;
-
-  std::thread server_thread([&] {
-    CommonSession sess = srv.accept_one();
-    if (sess.get_fd() < 0)
-      return;
+TEST(HandlerExceptionDoesNotStopServer) {
+  Running<PlainSession> r([](PlainSession &s) {
     std::string msg;
-    if (!sess.recv(msg))
-      return;
-    server_received = msg;
-    server_ok = sess.send(static_cast<uint64_t>(msg.size()));
-    close(sess.get_fd());
+    s.recv(msg);
+    if (msg == "boom") {
+      throw std::runtime_error("handler failed");
+    }
+    s.send(msg);
   });
-
-  uint64_t reply = 0;
-  bool client_ok = false;
-  try {
-    Client client("127.0.0.1", port, true);
-    bool s = client.send(std::string("hello encrypted system"));
-    uint64_t len;
-    bool r = client.recv(len);
-    reply = len;
-    client_ok = s && r;
-  } catch (const std::exception &e) {
-    std::cerr << "client error: " << e.what() << "\n";
+  {
+    Client<PlainSession> c("127.0.0.1", r.port(), opts());
+    c.send(std::string("boom"));
+    std::string got;
+    CHECK(!c.recv(got));
   }
-
-  server_thread.join();
-
-  Check("encrypted echo: round trip ok", client_ok && server_ok);
-  Check("encrypted echo: server received correct message",
-        server_received == "hello encrypted system");
-  Check("encrypted echo: client received correct length", reply == 22);
+  Client<PlainSession> c("127.0.0.1", r.port(), opts());
+  std::string got;
+  CHECK(c.send(std::string("ok")));
+  CHECK(c.recv(got));
+  CHECK(got == "ok");
 }
 
-void TestMultipleMessages() {
-  Server srv(0);
-  uint16_t port = get_port(srv);
-  const int N = 10;
-
-  std::vector<std::string> server_received;
-  bool server_ok = false;
-
-  std::thread server_thread([&] {
-    CommonSession sess = srv.accept_one();
-    if (sess.get_fd() < 0)
-      return;
-    for (int i = 0; i < N; ++i) {
-      std::string msg;
-      if (!sess.recv(msg))
-        return;
-      server_received.push_back(msg);
-      if (!sess.send(static_cast<uint64_t>(msg.size())))
-        return;
-    }
-    server_ok = true;
-    close(sess.get_fd());
-  });
-
-  bool client_ok = true;
-  try {
-    Client client("127.0.0.1", port, false);
-    for (int i = 0; i < N; ++i) {
-      std::string msg = "message-" + std::to_string(i);
-      if (!client.send(msg)) {
-        client_ok = false;
-        break;
-      }
-      uint64_t len;
-      if (!client.recv(len)) {
-        client_ok = false;
-        break;
+TEST(WritingToDisconnectedClientDoesNotKillProcess) {
+  // v1: SIGPIPE terminated the whole server.
+  std::atomic<bool> send_failed{false};
+  Running<PlainSession> r([&](PlainSession &s) {
+    std::string msg;
+    s.recv(msg);
+    std::this_thread::sleep_for(200ms); // client is gone by now
+    std::vector<uint8_t> big(1 << 20, 7);
+    for (int i = 0; i < 50 && !send_failed; ++i) {
+      if (!s.send(big)) {
+        send_failed = true;
       }
     }
-  } catch (const std::exception &e) {
-    std::cerr << "client error: " << e.what() << "\n";
-    client_ok = false;
-  }
-
-  server_thread.join();
-
-  Check("multi-msg: all messages exchanged", client_ok && server_ok);
-  Check("multi-msg: correct count",
-        static_cast<int>(server_received.size()) == N);
-  for (int i = 0; i < N && i < static_cast<int>(server_received.size()); ++i) {
-    std::string expected = "message-" + std::to_string(i);
-    Check(("multi-msg: msg[" + std::to_string(i) + "]").c_str(),
-          server_received[i] == expected);
-  }
-}
-
-void TestLargePayload() {
-  Server srv(0);
-  uint16_t port = get_port(srv);
-
-  const size_t SZ = 1024 * 512;
-  std::vector<uint8_t> sent(SZ);
-  for (size_t i = 0; i < SZ; ++i)
-    sent[i] = static_cast<uint8_t>(i & 0xff);
-
-  std::vector<uint8_t> server_received;
-  bool server_ok = false;
-
-  std::thread server_thread([&] {
-    CommonSession sess = srv.accept_one();
-    if (sess.get_fd() < 0)
-      return;
-    if (!sess.recv(server_received))
-      return;
-    server_ok = sess.send(static_cast<uint64_t>(server_received.size()));
-    close(sess.get_fd());
   });
-
-  uint64_t reply = 0;
-  bool client_ok = false;
-  try {
-    Client client("127.0.0.1", port, false);
-    bool s = client.send(sent);
-    uint64_t len;
-    bool r = client.recv(len);
-    reply = len;
-    client_ok = s && r;
-  } catch (const std::exception &e) {
-    std::cerr << "client error: " << e.what() << "\n";
+  {
+    Client<PlainSession> c("127.0.0.1", r.port(), opts());
+    c.send(std::string("bye"));
   }
-
-  server_thread.join();
-
-  Check("large payload: transfer ok", client_ok && server_ok);
-  Check("large payload: correct size reported", reply == SZ);
-  Check("large payload: data integrity", server_received == sent);
+  for (int i = 0; i < 100 && !send_failed; ++i) {
+    std::this_thread::sleep_for(20ms);
+  }
+  CHECK(send_failed);
 }
 
-void TestCustomStruct() {
-  Server srv(0);
-  uint16_t port = get_port(srv);
-
-  Packet sent{"system test packet", 0xdeadbeef, {1, -2, 3, -4, 42}};
-  Packet server_received;
-  Packet client_received;
-  bool server_ok = false;
-
-  std::thread server_thread([&] {
-    CommonSession sess = srv.accept_one();
-    if (sess.get_fd() < 0)
-      return;
-    if (!sess.recv(server_received))
-      return;
-    server_ok = sess.send(server_received);
-    close(sess.get_fd());
-  });
-
-  bool client_ok = false;
-  try {
-    Client client("127.0.0.1", port, false);
-    bool s = client.send(sent);
-    bool r = client.recv(client_received);
-    client_ok = s && r;
-  } catch (const std::exception &e) {
-    std::cerr << "client error: " << e.what() << "\n";
-  }
-
-  server_thread.join();
-
-  Check("custom struct: round trip ok", client_ok && server_ok);
-  Check("custom struct: server received correctly", server_received == sent);
-  Check("custom struct: client received echo", client_received == sent);
-}
-
-void TestEncryptedCustomStruct() {
-  Server srv(0);
-  uint16_t port = get_port(srv);
-
-  Packet sent{"encrypted packet", 1234567890ULL, {10, 20, 30}};
-  Packet server_received;
-  bool server_ok = false;
-
-  std::thread server_thread([&] {
-    CommonSession sess = srv.accept_one();
-    if (sess.get_fd() < 0)
-      return;
-    if (!sess.recv(server_received))
-      return;
-    server_ok = sess.send(static_cast<uint64_t>(server_received.values.size()));
-    close(sess.get_fd());
-  });
-
-  uint64_t reply = 0;
-  bool client_ok = false;
-  try {
-    Client client("127.0.0.1", port, true);
-    bool s = client.send(sent);
-    uint64_t len;
-    bool r = client.recv(len);
-    reply = len;
-    client_ok = s && r;
-  } catch (const std::exception &e) {
-    std::cerr << "client error: " << e.what() << "\n";
-  }
-
-  server_thread.join();
-
-  Check("enc custom struct: round trip ok", client_ok && server_ok);
-  Check("enc custom struct: server received correctly",
-        server_received == sent);
-  Check("enc custom struct: client got correct values count", reply == 3);
-}
-
-void TestMultipleSequentialClients() {
-  Server srv(0);
-  uint16_t port = get_port(srv);
-  const int N = 5;
-
-  std::vector<std::string> server_received(N);
-  std::atomic<int> ok_count{0};
-
-  std::thread server_thread([&] {
-    for (int i = 0; i < N; ++i) {
-      CommonSession sess = srv.accept_one();
-      if (sess.get_fd() < 0)
-        continue;
-      std::string msg;
-      if (sess.recv(msg)) {
-        server_received[i] = msg;
-        sess.send(static_cast<uint64_t>(i));
-        ++ok_count;
+TEST(StopUnblocksListenLoopAndHandlers) {
+  Server<Secure> server(0, opts(), "127.0.0.1");
+  std::atomic<bool> handler_started{false}, handler_returned{false};
+  std::thread loop([&] {
+    server.listen_loop([&](Secure &s) {
+      handler_started = true;
+      Packet p;
+      while (s.recv(p)) { // blocks: the client never sends
       }
-      close(sess.get_fd());
+      handler_returned = true;
+    });
+  });
+  Client<Secure> c("127.0.0.1", server.port(), opts());
+  for (int i = 0; i < 200 && !handler_started; ++i) {
+    std::this_thread::sleep_for(10ms);
+  }
+  CHECK(server.active_connections() == 1);
+  auto start = std::chrono::steady_clock::now();
+  server.stop();
+  loop.join();
+  CHECK(std::chrono::steady_clock::now() - start < 2s);
+  CHECK(handler_returned);
+  CHECK(server.active_connections() == 0);
+  server.stop(); // idempotent
+}
+
+TEST(ConnectionLimit) {
+  std::atomic<bool> release{false};
+  Running<PlainSession> r(
+      [&](PlainSession &s) {
+        while (!release) {
+          std::this_thread::sleep_for(5ms);
+        }
+        s.send(std::string("done"));
+      },
+      opts(), /*max_connections=*/1);
+
+  Client<PlainSession> first("127.0.0.1", r.port(), opts());
+  for (int i = 0; i < 100 && r.server.active_connections() == 0; ++i) {
+    std::this_thread::sleep_for(10ms);
+  }
+  bool rejected = false;
+  try {
+    Client<PlainSession> second("127.0.0.1", r.port(), opts());
+  } catch (const HandshakeError &) {
+    rejected = true;
+  }
+  CHECK(rejected);
+
+  release = true;
+  std::string got;
+  CHECK(first.recv(got));
+  first.close();
+  for (int i = 0; i < 100 && r.server.active_connections() != 0; ++i) {
+    std::this_thread::sleep_for(10ms);
+  }
+  Client<PlainSession> third("127.0.0.1", r.port(), opts());
+  CHECK(third.recv(got));
+  CHECK(got == "done");
+}
+
+TEST(AcceptOne) {
+  Server<EncryptedSession<PlainSession>> server(0, opts(), "127.0.0.1");
+  std::string got;
+  std::thread t([&] {
+    auto s = server.accept_one();
+    if (s) {
+      s->recv(got);
+      s->send(uint64_t(got.size()));
     }
   });
-
-  for (int i = 0; i < N; ++i) {
-    try {
-      Client client("127.0.0.1", port, false);
-      client.send(std::string("client-") + std::to_string(i));
-      uint64_t idx;
-      client.recv(idx);
-    } catch (const std::exception &e) {
-      std::cerr << "client " << i << " error: " << e.what() << "\n";
-    }
-  }
-
-  server_thread.join();
-
-  Check("sequential clients: all handled", ok_count.load() == N);
-  for (int i = 0; i < N; ++i) {
-    std::string expected = "client-" + std::to_string(i);
-    Check(("sequential clients: client[" + std::to_string(i) + "]").c_str(),
-          server_received[i] == expected);
-  }
+  Client<EncryptedSession<PlainSession>> c("127.0.0.1", server.port(), opts());
+  uint64_t n = 0;
+  CHECK(c.send(std::string("accept one")));
+  CHECK(c.recv(n));
+  t.join();
+  CHECK(got == "accept one");
+  CHECK(n == 10);
 }
 
-void TestMixedTypes() {
-  Server srv(0);
-  uint16_t port = get_port(srv);
-
-  bool server_ok = false;
-  std::string rx_str;
-  uint64_t rx_u64 = 0;
-  std::vector<int32_t> rx_vec;
-
-  std::thread server_thread([&] {
-    CommonSession sess = srv.accept_one();
-    if (sess.get_fd() < 0)
-      return;
-    if (!sess.recv(rx_str))
-      return;
-    if (!sess.recv(rx_u64))
-      return;
-    if (!sess.recv(rx_vec))
-      return;
-    server_ok = sess.send(static_cast<uint64_t>(rx_str.size() + rx_vec.size()));
-    close(sess.get_fd());
+TEST(AcceptOneReturnsAfterStop) {
+  Server<PlainSession> server(0, opts(), "127.0.0.1");
+  std::thread stopper([&] {
+    std::this_thread::sleep_for(100ms);
+    server.stop();
   });
+  CHECK(!server.accept_one().has_value());
+  stopper.join();
+}
 
-  uint64_t reply = 0;
-  bool client_ok = false;
-  try {
-    Client client("127.0.0.1", port, false);
-    bool a = client.send(std::string("hello"));
-    bool b = client.send(uint64_t{42});
-    bool c = client.send(std::vector<int32_t>{1, 2, 3});
-    uint64_t len;
-    bool d = client.recv(len);
-    reply = len;
-    client_ok = a && b && c && d;
-  } catch (const std::exception &e) {
-    std::cerr << "client error: " << e.what() << "\n";
+TEST(HostnamesAndIpv6) {
+  {
+    Server<PlainSession> server(0, opts()); // all interfaces
+    std::thread t([&] {
+      auto s = server.accept_one();
+      if (s) s->send(std::string("hi"));
+    });
+    Client<PlainSession> c("localhost", server.port(), opts());
+    std::string got;
+    CHECK(c.recv(got));
+    CHECK(got == "hi");
+    t.join();
   }
-
-  server_thread.join();
-
-  Check("mixed types: all transfers ok", client_ok && server_ok);
-  Check("mixed types: string received", rx_str == "hello");
-  Check("mixed types: uint64 received", rx_u64 == 42);
-  Check("mixed types: vector received",
-        (rx_vec == std::vector<int32_t>{1, 2, 3}));
-  Check("mixed types: summary length correct", reply == 5 + 3);
-}
-
-void TestEncryptedLargePayload() {
-  Server srv(0);
-  uint16_t port = get_port(srv);
-
-  const size_t SZ = 1024 * 256;
-  std::vector<uint8_t> sent(SZ);
-  for (size_t i = 0; i < SZ; ++i)
-    sent[i] = static_cast<uint8_t>((i * 7 + 13) & 0xff);
-
-  std::vector<uint8_t> server_received;
-  bool server_ok = false;
-
-  std::thread server_thread([&] {
-    CommonSession sess = srv.accept_one();
-    if (sess.get_fd() < 0)
-      return;
-    if (!sess.recv(server_received))
-      return;
-    server_ok = sess.send(static_cast<uint64_t>(server_received.size()));
-    close(sess.get_fd());
-  });
-
-  uint64_t reply = 0;
-  bool client_ok = false;
   try {
-    Client client("127.0.0.1", port, true);
-    bool s = client.send(sent);
-    uint64_t len;
-    bool r = client.recv(len);
-    reply = len;
-    client_ok = s && r;
-  } catch (const std::exception &e) {
-    std::cerr << "client error: " << e.what() << "\n";
+    Server<PlainSession> server(0, opts(), "::1");
+    std::thread t([&] {
+      auto s = server.accept_one();
+      if (s) s->send(std::string("v6"));
+    });
+    Client<PlainSession> c("::1", server.port(), opts());
+    std::string got;
+    CHECK(c.recv(got));
+    CHECK(got == "v6");
+    t.join();
+  } catch (const NetworkError &) {
+    std::printf("  (IPv6 loopback unavailable, skipped)\n");
   }
-
-  server_thread.join();
-
-  Check("enc large payload: transfer ok", client_ok && server_ok);
-  Check("enc large payload: correct size", reply == SZ);
-  Check("enc large payload: data integrity", server_received == sent);
 }
 
-int main() {
-  TestPlainEchoRoundTrip();
-  TestEncryptedEchoRoundTrip();
-  TestMultipleMessages();
-  TestLargePayload();
-  TestCustomStruct();
-  TestEncryptedCustomStruct();
-  TestMultipleSequentialClients();
-  TestMixedTypes();
-  TestEncryptedLargePayload();
+TEST(ConnectErrorsThrow) {
+  uint16_t closed_port;
+  {
+    Server<PlainSession> s(0, opts(), "127.0.0.1");
+    closed_port = s.port();
+  }
+  bool threw = false;
+  try {
+    Client<PlainSession> c("127.0.0.1", closed_port, opts());
+  } catch (const NetworkError &) {
+    threw = true;
+  }
+  CHECK(threw);
 
-  std::cout << "\nResults: " << g_pass << " passed, " << g_fail << " failed\n";
-  return g_fail > 0 ? 1 : 0;
+  threw = false;
+  try {
+    Client<PlainSession> c("no-such-host.invalid", 80, opts());
+  } catch (const NetworkError &) {
+    threw = true;
+  }
+  CHECK(threw);
 }
+
+TEST_MAIN()
