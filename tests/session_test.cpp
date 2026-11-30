@@ -1,277 +1,378 @@
-#include "ionet/session.hpp"
-#include <iostream>
-#include <string>
-#include <sys/socket.h>
+#include "ionet/ionet.hpp"
+#include "test.hpp"
+
+#include <chrono>
 #include <thread>
-#include <vector>
 
-int g_pass = 0;
-int g_fail = 0;
+using namespace ionet;
+using namespace std::chrono_literals;
 
-void Check(const char *name, bool ok) {
-  if (ok) {
-    std::cout << "[PASS] " << name << "\n";
-    ++g_pass;
-  } else {
-    std::cerr << "[FAIL] " << name << "\n";
-    ++g_fail;
+using Plain = PlainSession;
+using Enc = EncryptedSession<PlainSession>;
+using Zip = CompressedSession<PlainSession>;
+using EncZip = EncryptedSession<CompressedSession<PlainSession>>;
+using ZipEnc = CompressedSession<EncryptedSession<PlainSession>>;
+using EncEnc = EncryptedSession<EncryptedSession<PlainSession>>;
+
+static std::pair<Socket, Socket> socket_pair() {
+  int fds[2];
+  if (::socketpair(AF_UNIX, SOCK_STREAM, 0, fds) != 0) {
+    throw std::runtime_error("socketpair failed");
   }
+  return {Socket(fds[0]), Socket(fds[1])};
 }
 
-struct RoundTrip {
-  std::string server_msg;
-  uint64_t client_len = 0;
-  bool ok = false;
+static Options test_options() {
+  Options o;
+  o.handshake_timeout = 5s;
+  o.io_timeout = 5s;
+  return o;
+}
+
+/// Two connected sessions after a handshake (a = initiator, b = responder).
+template <typename A, typename B = A> struct Pair {
+  A a;
+  B b;
+  bool ok_a = false;
+  bool ok_b = false;
+
+  explicit Pair(Options o = test_options())
+      : Pair(socket_pair(), o) {}
+
+  Pair(std::pair<Socket, Socket> s, Options o)
+      : a(std::move(s.first), o), b(std::move(s.second), o) {
+    std::thread t([&] { ok_a = a.handshake_initiator(); });
+    ok_b = b.handshake_responder();
+    t.join();
+  }
 };
 
-RoundTrip RunCommon(bool encrypted) {
-  int sv[2];
-  if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv) != 0)
-    return {};
+struct Message {
+  std::string text;
+  uint64_t id = 0;
+  std::vector<int32_t> values;
+  SERIALIZABLE(text, id, values)
+  bool operator==(const Message &) const = default;
+};
 
-  RoundTrip rt;
-
-  std::thread server_thread([&] {
-    CommonSession s;
-    s.set_fd(sv[1]);
-    if (!s.handshake_responder())
-      return;
-
-    std::string msg;
-    if (!s.recv(msg))
-      return;
-    rt.server_msg = msg;
-    s.send(static_cast<uint64_t>(msg.size()));
-  });
-
-  {
-    CommonSession c;
-    c.set_fd(sv[0]);
-    SessionHeaders shi{encrypted};
-    if (c.handshake_initiator(shi)) {
-      std::string payload =
-          encrypted ? "hello encrypted world" : "hello plain world";
-      if (c.send(payload)) {
-        uint64_t len = 0;
-        if (c.recv(len)) {
-          rt.client_len = len;
-          rt.ok = true;
-        }
-      }
-    }
-  }
-
-  server_thread.join();
-  return rt;
-}
-
-void TestCommonEncrypted() {
-  auto rt = RunCommon(/*encrypted=*/true);
-  Check("common encrypted: handshake + round-trip ok", rt.ok);
-  Check("common encrypted: server received correct message",
-        rt.server_msg == "hello encrypted world");
-  Check("common encrypted: client received correct length",
-        rt.client_len == 21);
-}
-
-void TestCommonPlain() {
-  auto rt = RunCommon(/*encrypted=*/false);
-  Check("common plain: handshake + round-trip ok", rt.ok);
-  Check("common plain: server received correct message",
-        rt.server_msg == "hello plain world");
-  Check("common plain: client received correct length", rt.client_len == 17);
-}
-
-void TestEncryptedSessionDirect() {
-  int sv[2];
-  if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv) != 0) {
-    ++g_fail;
+template <typename S> static void exchange_messages(const char *name) {
+  Pair<S> p;
+  CHECK(p.ok_a && p.ok_b);
+  if (!(p.ok_a && p.ok_b)) {
+    std::printf("  handshake failed for %s\n", name);
     return;
   }
-
-  std::string received;
-  uint64_t received_len = 0;
-  bool server_ok = false;
-
-  std::thread server_thread([&] {
-    EncryptedSession s;
-    s.set_fd(sv[1]);
-    if (!s.handshake_responder())
-      return;
-    std::string msg;
-    if (!s.recv(msg))
-      return;
-    received = msg;
-    server_ok = s.send(static_cast<uint64_t>(msg.size()));
-  });
-
-  EncryptedSession c;
-  c.set_fd(sv[0]);
-  bool client_ok = c.handshake_initiator() &&
-                   c.send(std::string("hello encrypted world")) &&
-                   c.recv(received_len);
-
-  server_thread.join();
-
-  Check("encrypted direct: handshake + send ok", client_ok && server_ok);
-  Check("encrypted direct: server received correct message",
-        received == "hello encrypted world");
-  Check("encrypted direct: client received correct length", received_len == 21);
+  for (int i = 0; i < 20; ++i) {
+    Message m{"message #" + std::to_string(i) + std::string(size_t(i) * 50, 'x'),
+              uint64_t(i), {i, -i, i * i}};
+    Message got;
+    CHECK(p.a.send(m));
+    CHECK(p.b.recv(got));
+    CHECK(got == m);
+    uint64_t reply = 0;
+    CHECK(p.b.send(uint64_t(got.text.size())));
+    CHECK(p.a.recv(reply));
+    CHECK(reply == m.text.size());
+  }
+  std::vector<uint8_t> empty, got = {1};
+  CHECK(p.a.send(empty));
+  CHECK(p.b.recv(got));
+  CHECK(got.empty());
 }
 
-void TestPlainSessionDirect() {
-  int sv[2];
-  if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv) != 0) {
-    ++g_fail;
-    return;
-  }
-
-  std::string received;
-  uint64_t received_len = 0;
-  bool server_ok = false;
-
-  std::thread server_thread([&] {
-    PlainSession s;
-    s.set_fd(sv[1]);
-    s.handshake_responder();
-    std::string msg;
-    if (!s.recv(msg))
-      return;
-    received = msg;
-    server_ok = s.send(static_cast<uint64_t>(msg.size()));
-  });
-
-  PlainSession c;
-  c.set_fd(sv[0]);
-  bool client_ok = c.handshake_initiator() &&
-                   c.send(std::string("hello plain world")) &&
-                   c.recv(received_len);
-
-  server_thread.join();
-
-  Check("plain direct: handshake + send ok", client_ok && server_ok);
-  Check("plain direct: server received correct message",
-        received == "hello plain world");
-  Check("plain direct: client received correct length", received_len == 17);
+TEST(AllStacksExchangeMessages) {
+  exchange_messages<Plain>("Plain");
+  exchange_messages<Enc>("Encrypted<Plain>");
+  exchange_messages<Zip>("Compressed<Plain>");
+  exchange_messages<EncZip>("Encrypted<Compressed<Plain>>");
+  exchange_messages<ZipEnc>("Compressed<Encrypted<Plain>>");
+  exchange_messages<EncEnc>("Encrypted<Encrypted<Plain>>");
 }
 
-template <typename Client, typename Server>
-void TestTypes(const char *label, Client &c, Server &s) {
+TEST(StackNames) {
+  auto [x, y] = socket_pair();
+  EncZip s(std::move(x));
+  CHECK(s.stack_name() == "Encrypted<Compressed<Plain>>");
+  CommonSession &base = s;
+  CHECK(base.stack_name() == "Encrypted<Compressed<Plain>>");
+  CHECK(ZipEnc(std::move(y)).stack_name() == "Compressed<Encrypted<Plain>>");
+}
+
+TEST(SessionsWorkThroughBaseReference) {
+  Pair<EncZip, EncZip> p;
+  CHECK(p.ok_a && p.ok_b);
+  CommonSession &a = p.a;
+  CommonSession &b = p.b;
+  std::string got;
+  CHECK(a.send(std::string("via base")));
+  CHECK(b.recv(got));
+  CHECK(got == "via base");
+}
+
+TEST(StackMismatchIsRejected) {
   {
-    std::string rx;
-    bool ok = c.send(std::string("type test")) && s.recv(rx);
-    Check((std::string(label) + ": send/recv string").c_str(),
-          ok && rx == "type test");
+    Pair<Plain, Enc> p; // no silent downgrade to plain
+    CHECK(!p.ok_a);
+    CHECK(!p.ok_b);
+    CHECK(p.a.error() == Error::Protocol);
+    CHECK(p.b.error() == Error::Protocol);
+    CHECK(!p.a.is_open());
   }
   {
-    uint64_t rx = 0;
-    bool ok = c.send(uint64_t{12345678}) && s.recv(rx);
-    Check((std::string(label) + ": send/recv uint64").c_str(),
-          ok && rx == 12345678);
-  }
-  {
-    std::vector<std::string> rx;
-    std::vector<std::string> tx{"foo", "bar", "baz"};
-    bool ok = c.send(tx) && s.recv(rx);
-    Check((std::string(label) + ": send/recv vector<string>").c_str(),
-          ok && rx == tx);
+    Pair<EncZip, ZipEnc> p; // same layers, different order
+    CHECK(!p.ok_a && !p.ok_b);
   }
 }
 
-void TestTypesEncrypted() {
-  int sv[2];
-  if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv) != 0) {
-    ++g_fail;
-    return;
+TEST(CompressionHappensBeforeEncryption) {
+  std::string text;
+  for (int i = 0; i < 200; ++i) {
+    text += "compressible text, compressible text. ";
   }
+  auto payload = test::str(text);
 
-  EncryptedSession s, c;
-  s.set_fd(sv[1]);
-  c.set_fd(sv[0]);
+  Pair<EncZip> good;
+  Bytes a = payload;
+  CHECK(good.a.layer_encode(a) == Error::None);
+  CHECK(a.size() < payload.size() / 2); // compressed, then 16-byte tag
 
-  bool hs_ok = false;
-  std::thread t([&] { hs_ok = s.handshake_responder(); });
-  c.handshake_initiator();
-  t.join();
+  Pair<ZipEnc> bad;
+  Bytes b = payload;
+  CHECK(bad.a.layer_encode(b) == Error::None);
+  CHECK(b.size() > payload.size()); // ciphertext does not compress
 
-  Check("encrypted types: handshake ok", hs_ok);
-  auto run = [&](auto send_fn, auto recv_fn) -> bool {
-    bool r = false;
-    std::thread st([&] { r = recv_fn(); });
-    bool s2 = send_fn();
-    st.join();
-    return s2 && r;
+  Pair<Enc> enc;
+  Bytes c = payload;
+  CHECK(enc.a.layer_encode(c) == Error::None);
+  CHECK(c.size() == payload.size() + 16);
+  CHECK(std::search(c.begin(), c.end(), payload.begin(), payload.begin() + 20) ==
+        c.end()); // plaintext does not appear on the wire
+}
+
+TEST(TamperedFrameIsDetected) {
+  Pair<Enc> p;
+  CHECK(p.ok_a && p.ok_b);
+  Bytes frame = test::str("transfer 100 to alice");
+  CHECK(p.a.layer_encode(frame) == Error::None);
+  frame[3] ^= 0x01;
+  CHECK(detail::write_frame(p.a.socket(), frame));
+  std::string got;
+  CHECK(!p.b.recv(got));
+  CHECK(p.b.error() == Error::Integrity);
+  CHECK(!p.b.is_open()); // a desynchronised stream is closed
+}
+
+TEST(ReplayedAndReorderedFramesAreDetected) {
+  Pair<Enc> p;
+  CHECK(p.ok_a && p.ok_b);
+  Bytes f1 = test::str("first"), f2 = test::str("second");
+  CHECK(p.a.layer_encode(f1) == Error::None);
+  CHECK(p.a.layer_encode(f2) == Error::None);
+
+  Bytes copy = f2;
+  CHECK(p.b.layer_decode(copy) == Error::Integrity); // out of order
+  copy = f1;
+  CHECK(p.b.layer_decode(copy) == Error::None);
+  CHECK(copy == test::str("first"));
+  copy = f1;
+  CHECK(p.b.layer_decode(copy) == Error::Integrity); // replay
+  copy = f2;
+  CHECK(p.b.layer_decode(copy) == Error::None);
+  Bytes shorty = {1, 2, 3};
+  CHECK(p.b.layer_decode(shorty) == Error::Integrity); // shorter than a tag
+}
+
+TEST(DirectionsUseDifferentKeys) {
+  Pair<Enc> p;
+  Bytes f = test::str("reflect me");
+  CHECK(p.a.layer_encode(f) == Error::None);
+  CHECK(p.a.layer_decode(f) == Error::Integrity); // reflected back to sender
+}
+
+static void write_hello(Socket &s, const std::string &stack) {
+  std::string hello = "IONET2:" + stack;
+  detail::write_frame(s, ByteView(reinterpret_cast<const uint8_t *>(hello.data()),
+                                  hello.size()));
+}
+
+TEST(LowOrderPublicKeysAreRejected) {
+  // v1 accepted the neutral point and derived an all-zero key.
+  const std::vector<std::vector<uint8_t>> bad = {
+      std::vector<uint8_t>(32, 0),
+      test::hex("0100000000000000000000000000000000000000000000000000000000000000"),
+      test::hex("e0eb7a7c3b41b8ae1656e3faf19fc46ada098deb9c32b1fd866205165f49b800"),
+      test::hex("ecffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f"),
   };
-  (void)run;
-  {
-    std::string rx;
-    std::thread st([&] { s.recv(rx); });
-    c.send(std::string("enc type test"));
-    st.join();
-    Check("encrypted types: string round-trip", rx == "enc type test");
-  }
-  {
-    uint64_t rx = 0;
-    std::thread st([&] { s.recv(rx); });
-    c.send(uint64_t{99999});
-    st.join();
-    Check("encrypted types: uint64 round-trip", rx == 99999);
-  }
-  {
-    std::vector<std::string> rx;
-    std::vector<std::string> tx{"a", "bb", "ccc"};
-    std::thread st([&] { s.recv(rx); });
-    c.send(tx);
-    st.join();
-    Check("encrypted types: vector<string> round-trip", rx == tx);
+  for (const auto &key : bad) {
+    auto [x, y] = socket_pair();
+    Enc server(std::move(y), test_options());
+    std::thread attacker([&, s = std::move(x)]() mutable {
+      write_hello(s, "Encrypted<Plain>");
+      detail::write_frame(s, key);
+      Bytes sink;
+      while (detail::read_frame(s, sink, 1 << 16) == detail::ReadResult::Ok) {
+      }
+    });
+    CHECK(!server.handshake_responder());
+    CHECK(server.error() == Error::Protocol);
+    attacker.join();
   }
 }
 
-void TestTypesPlain() {
-  int sv[2];
-  if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv) != 0) {
-    ++g_fail;
-    return;
-  }
-
-  PlainSession s, c;
-  s.set_fd(sv[1]);
-  c.set_fd(sv[0]);
-  s.handshake_responder();
-  c.handshake_initiator();
-
-  {
-    std::string rx;
-    std::thread st([&] { s.recv(rx); });
-    c.send(std::string("plain type test"));
-    st.join();
-    Check("plain types: string round-trip", rx == "plain type test");
-  }
-  {
-    uint64_t rx = 0;
-    std::thread st([&] { s.recv(rx); });
-    c.send(uint64_t{42});
-    st.join();
-    Check("plain types: uint64 round-trip", rx == 42);
-  }
-  {
-    std::vector<std::string> rx;
-    std::vector<std::string> tx{"x", "y", "z"};
-    std::thread st([&] { s.recv(rx); });
-    c.send(tx);
-    st.join();
-    Check("plain types: vector<string> round-trip", rx == tx);
-  }
+TEST(BadKeyConfirmationIsRejected) {
+  auto [x, y] = socket_pair();
+  Enc server(std::move(y), test_options());
+  std::thread attacker([&, s = std::move(x)]() mutable {
+    write_hello(s, "Encrypted<Plain>");
+    auto kp = crypto::KeyPair::generate();
+    detail::write_frame(s, kp.public_key);
+    detail::write_frame(s, std::vector<uint8_t>(16, 0xab)); // forged tag
+    Bytes sink;
+    while (detail::read_frame(s, sink, 1 << 16) == detail::ReadResult::Ok) {
+    }
+  });
+  CHECK(!server.handshake_responder());
+  CHECK(server.error() == Error::Integrity);
+  attacker.join();
 }
 
-int main() {
-  TestEncryptedSessionDirect();
-  TestPlainSessionDirect();
-  TestCommonEncrypted();
-  TestCommonPlain();
-  TestTypesEncrypted();
-  TestTypesPlain();
-
-  std::cout << "\nResults: " << g_pass << " passed, " << g_fail << " failed\n";
-  return g_fail > 0 ? 1 : 0;
+TEST(OversizedFrameIsRefusedWithoutAllocating) {
+  Pair<Plain> p;
+  CHECK(p.ok_a && p.ok_b);
+  uint8_t hdr[4] = {0xff, 0xff, 0xff, 0xff}; // announces 4 GiB
+  CHECK(p.a.socket().send_all(hdr, 4));
+  std::string got;
+  CHECK(!p.b.recv(got));
+  CHECK(p.b.error() == Error::FrameTooLarge);
+  CHECK(!p.b.is_open());
 }
+
+TEST(SendAboveLimitFailsLocally) {
+  Options o = test_options();
+  o.max_frame_size = 1000;
+  Pair<Plain> p(o);
+  CHECK(!p.a.send(std::string(2000, 'x')));
+  CHECK(p.a.error() == Error::FrameTooLarge);
+  CHECK(p.a.is_open()); // nothing was sent, the connection is still fine
+  std::string got;
+  CHECK(p.a.send(std::string("small")));
+  CHECK(p.b.recv(got));
+  CHECK(got == "small");
+}
+
+TEST(DecompressionBombIsRefused) {
+  Options o = test_options();
+  o.max_frame_size = 20000;
+  Pair<Zip> p(o);
+  CHECK(p.ok_a && p.ok_b);
+  // 150 KB of zeros packs to ~19 KB: fits on the wire, must not be unpacked.
+  auto bomb = huffman::compress(std::vector<uint8_t>(150000, 0));
+  CHECK(bomb.size() < 20000);
+  // Write from another thread: the frame is larger than the socket buffer on
+  // some systems (8 KiB for AF_UNIX on macOS).
+  std::thread writer([&] { detail::write_frame(p.a.socket(), bomb); });
+  Bytes got;
+  CHECK(!p.b.recv_frame(got));
+  CHECK(p.b.error() == Error::Protocol);
+  writer.join();
+}
+
+TEST(WrongTypeKeepsConnectionOpen) {
+  Pair<EncZip> p;
+  CHECK(p.ok_a && p.ok_b);
+  CHECK(p.a.send(std::string("not a number")));
+  uint32_t n = 0;
+  CHECK(!p.b.recv(n));
+  CHECK(p.b.error() == Error::Deserialize);
+  CHECK(p.b.is_open());
+  CHECK(p.a.send(uint32_t{7}));
+  CHECK(p.b.recv(n));
+  CHECK(n == 7);
+}
+
+TEST(HandshakeTimesOutOnSilentPeer) {
+  auto [x, y] = socket_pair();
+  Options o;
+  o.handshake_timeout = 200ms;
+  Enc server(std::move(y), o);
+  auto start = std::chrono::steady_clock::now();
+  CHECK(!server.handshake_responder());
+  auto took = std::chrono::steady_clock::now() - start;
+  CHECK(server.error() == Error::Closed);
+  CHECK(took < 3s);
+}
+
+TEST(ClosedPeerIsReported) {
+  Pair<Enc> p;
+  p.a.close();
+  std::string got;
+  CHECK(!p.b.recv(got));
+  CHECK(p.b.error() == Error::Closed);
+  CHECK(!p.a.send(std::string("after close")));
+  CHECK(p.a.error() == Error::Closed);
+}
+
+TEST(SendBeforeHandshakeFails) {
+  auto [x, y] = socket_pair();
+  Enc s(std::move(x));
+  CHECK(!s.send(std::string("too early")));
+}
+
+TEST(SessionsAreMovable) {
+  Pair<EncZip> p;
+  EncZip moved = std::move(p.a);
+  std::string got;
+  CHECK(moved.send(std::string("moved")));
+  CHECK(p.b.recv(got));
+  CHECK(got == "moved");
+}
+
+TEST(FullDuplexFromTwoThreads) {
+  Pair<EncZip> p;
+  CHECK(p.ok_a && p.ok_b);
+  const int n = 300;
+  bool a_ok = true, b_ok = true;
+  // a sends while b sends; each side receives on another thread.
+  std::thread a_send([&] {
+    for (int i = 0; i < n; ++i) a_ok &= p.a.send(int32_t(i));
+  });
+  std::thread b_send([&] {
+    for (int i = 0; i < n; ++i) b_ok &= p.b.send(int32_t(-i));
+  });
+  bool a_recv_ok = true, b_recv_ok = true;
+  std::thread a_recv([&] {
+    for (int i = 0; i < n; ++i) {
+      int32_t v = 1;
+      a_recv_ok &= p.a.recv(v) && v == -i;
+    }
+  });
+  for (int i = 0; i < n; ++i) {
+    int32_t v = -1;
+    b_recv_ok &= p.b.recv(v) && v == i;
+  }
+  a_send.join();
+  b_send.join();
+  a_recv.join();
+  CHECK(a_ok && b_ok && a_recv_ok && b_recv_ok);
+}
+
+TEST(SocketIsClosedByDestructor) {
+  auto [x, y] = socket_pair();
+  int fd = x.fd();
+  {
+    Plain s(std::move(x));
+    CHECK(s.socket().fd() == fd);
+  }
+  CHECK(::fcntl(fd, F_GETFD) == -1); // descriptor released
+  uint8_t b;
+  CHECK(!y.recv_all(&b, 1)); // peer sees EOF
+}
+
+TEST(SendToClosedPeerDoesNotRaiseSigpipe) {
+  auto [x, y] = socket_pair();
+  y.close();
+  std::vector<uint8_t> data(1 << 20, 1);
+  CHECK(!x.send_all(data.data(), data.size())); // process would die in v1
+}
+
+TEST_MAIN()

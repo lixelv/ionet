@@ -1,29 +1,28 @@
-#include "ionet/client.hpp"
+// Interactive client: sends each line of stdin to the example server.
+// Usage: example_client [host]
+
+#include "common.hpp"
 #include <iostream>
-#include <string>
 
-int main() {
+int main(int argc, char **argv) {
+  std::string host = argc > 1 ? argv[1] : "localhost";
   try {
-    Client client("127.0.0.1", 8002);
-    std::cout << "Connected (encrypted). Type messages, Ctrl+C to quit.\n";
+    ionet::Client<ChatSession> client(host, chat_port);
+    std::cout << "Connected to " << host << " (encrypted, compressed). "
+              << "Type messages, Ctrl+D to quit.\n";
 
-    std::string input;
-    while (std::getline(std::cin, input)) {
-      if (input.empty())
+    std::string line;
+    while (std::getline(std::cin, line)) {
+      if (line.empty()) {
         continue;
-
-      if (!client.send(input)) {
-        std::cerr << "send failed\n";
-        break;
       }
-
-      uint64_t reply;
-      if (!client.recv(reply)) {
-        std::cerr << "recv failed\n";
-        break;
+      uint64_t reply = 0;
+      if (!client.send(ChatMessage{"client", line}) || !client.recv(reply)) {
+        std::cerr << "Connection lost: " << ionet::to_string(client.error())
+                  << "\n";
+        return 1;
       }
-
-      std::cout << "Server reply: " << reply << " bytes received\n";
+      std::cout << "Server got " << reply << " bytes\n";
     }
   } catch (const std::exception &e) {
     std::cerr << "Error: " << e.what() << "\n";

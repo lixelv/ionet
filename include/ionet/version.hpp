@@ -1,0 +1,6 @@
+#pragma once
+
+#define IONET_VERSION_MAJOR 2
+#define IONET_VERSION_MINOR 0
+#define IONET_VERSION_PATCH 0
+#define IONET_VERSION "2.0.0"

@@ -4,26 +4,73 @@ on:
   push:
     branches: [main]
   pull_request:
-    branches: [main]
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
   test:
-    name: ${{ matrix.os }} / ${{ matrix.build_type }}
+    name: ${{ matrix.os }} / ${{ matrix.cxx }} / ${{ matrix.build_type }}
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
-        build_type: [Debug, Release]
-
+        include:
+          - { os: ubuntu-latest, cxx: g++, build_type: Debug }
+          - { os: ubuntu-latest, cxx: g++, build_type: Release }
+          - { os: ubuntu-latest, cxx: clang++, build_type: Debug }
+          - { os: ubuntu-latest, cxx: clang++, build_type: Release }
+          - { os: macos-latest, cxx: clang++, build_type: Debug }
+          - { os: macos-latest, cxx: clang++, build_type: Release }
     steps:
       - uses: actions/checkout@v4
 
-      - name: Configure CMake
-        run: cmake -B build -DCMAKE_BUILD_TYPE=${{ matrix.build_type }}
+      - name: Configure
+        run: >
+          cmake -B build
+          -DCMAKE_CXX_COMPILER=${{ matrix.cxx }}
+          -DCMAKE_BUILD_TYPE=${{ matrix.build_type }}
+          -DIONET_WERROR=ON
+          -DIONET_BUILD_EXAMPLES=ON
 
       - name: Build
         run: cmake --build build --parallel
 
       - name: Test
+        run: ctest --test-dir build --output-on-failure
+
+      - name: Install and consume with find_package
+        run: |
+          cmake --install build --prefix "$PWD/prefix"
+          cmake -S tests/consumer -B consumer -DCMAKE_CXX_COMPILER=${{ matrix.cxx }} -DCMAKE_PREFIX_PATH="$PWD/prefix"
+          cmake --build consumer
+          ./consumer/consumer
+
+  sanitizers:
+    name: sanitize / ${{ matrix.sanitize }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        sanitize: [ "address,undefined", "thread" ]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure
+        run: >
+          cmake -B build
+          -DCMAKE_CXX_COMPILER=clang++
+          -DCMAKE_BUILD_TYPE=RelWithDebInfo
+          -DIONET_WERROR=ON
+          -DIONET_SANITIZE=${{ matrix.sanitize }}
+
+      - name: Build
+        run: cmake --build build --parallel
+
+      - name: Test
+        env:
+          ASAN_OPTIONS: detect_leaks=1:abort_on_error=1
+          UBSAN_OPTIONS: print_stacktrace=1:halt_on_error=1
+          TSAN_OPTIONS: halt_on_error=1
         run: ctest --test-dir build --output-on-failure
