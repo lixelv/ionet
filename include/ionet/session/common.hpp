@@ -224,10 +224,13 @@ public:
     return true;
   }
 
-  /// Closes the connection. Safe to call more than once.
+  /// Closes the connection. Safe to call more than once and from any thread:
+  /// the descriptor is only shut down (waking a thread blocked in send/recv)
+  /// and is released by the destructor, so it cannot be reused by the OS
+  /// while the other direction is still using it.
   void close() {
     ready_ = false;
-    socket().close();
+    socket().shutdown();
   }
 
   /// Reason for the last failure.
