@@ -375,4 +375,56 @@ TEST(SendToClosedPeerDoesNotRaiseSigpipe) {
   CHECK(!x.send_all(data.data(), data.size())); // process would die in v1
 }
 
+TEST(FailureKeepsDescriptorOpen) {
+  auto [x, y] = socket_pair();
+  Plain s(std::move(x));
+  int fd = s.socket().fd();
+  y.close();
+  std::string got;
+  CHECK(!s.recv(got));
+  CHECK(s.error() == Error::Closed);
+  CHECK(!s.is_open());
+  CHECK(s.socket().fd() == fd); // not closed, so it cannot be reused
+  CHECK(::fcntl(fd, F_GETFD) != -1);
+  s.close();
+  s.close();
+  CHECK(s.socket().fd() == fd);
+}
+
+TEST(DuplexPeerDisconnectMidStream) {
+  for (int round = 0; round < 20; ++round) {
+    auto [x, y] = socket_pair();
+    Plain a(std::move(x));
+    Plain b(std::move(y));
+    std::atomic<bool> stop{false};
+    std::thread a_send([&] {
+      int32_t v = 0;
+      while (!stop && a.send(v++)) {
+      }
+    });
+    std::thread a_recv([&] {
+      int32_t v;
+      while (a.recv(v)) {
+      }
+    });
+    std::thread b_send([&] {
+      int32_t v = 0;
+      while (b.send(v++)) {
+      }
+    });
+    std::thread b_recv([&] {
+      int32_t v;
+      for (int i = 0; i < 200 && b.recv(v); ++i) {
+      }
+      b.close(); // peer disconnects mid-stream
+    });
+    b_recv.join();
+    b_send.join();
+    a_send.join();
+    a_recv.join();
+    stop = true;
+    CHECK(!a.is_open());
+  }
+}
+
 TEST_MAIN()

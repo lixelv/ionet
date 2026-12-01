@@ -118,7 +118,8 @@ public:
   // ---- application API ----------------------------------------------------
 
   /// Exchanges protocol version and stack name, then runs every layer's
-  /// handshake. Uses Options::handshake_timeout. Closes the socket on failure.
+  /// handshake. Uses Options::handshake_timeout. Shuts the socket down on
+  /// failure.
   bool handshake(Role role) {
     Socket &s = socket();
     const Options &o = options();
@@ -224,10 +225,13 @@ public:
     return true;
   }
 
-  /// Closes the connection. Safe to call more than once.
+  /// Closes the connection. Safe to call more than once and from any thread.
+  /// Only shuts the socket down: that wakes a thread blocked in send()/recv()
+  /// and the descriptor is released exactly once, by the destructor, so it
+  /// can never be reused while another thread still uses it.
   void close() {
     ready_ = false;
-    socket().close();
+    socket().shutdown();
   }
 
   /// Reason for the last failure.
@@ -245,7 +249,7 @@ protected:
     return *this;
   }
 
-  /// Records the error and closes the connection.
+  /// Records the error and shuts the connection down.
   bool fail(Error e) {
     error_ = e;
     close();
