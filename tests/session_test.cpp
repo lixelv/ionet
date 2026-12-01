@@ -13,6 +13,11 @@ using Zip = CompressedSession<PlainSession>;
 using EncZip = EncryptedSession<CompressedSession<PlainSession>>;
 using ZipEnc = CompressedSession<EncryptedSession<PlainSession>>;
 using EncEnc = EncryptedSession<EncryptedSession<PlainSession>>;
+using Lz = LzSession<PlainSession>;
+using Def = DeflateSession<PlainSession>;
+using EncLz = EncryptedSession<LzSession<PlainSession>>;
+using EncDef = EncryptedSession<DeflateSession<PlainSession>>;
+using ZipLz = CompressedSession<LzSession<PlainSession>>;
 
 static std::pair<Socket, Socket> socket_pair() {
   int fds[2];
@@ -87,6 +92,11 @@ TEST(AllStacksExchangeMessages) {
   exchange_messages<EncZip>("Encrypted<Compressed<Plain>>");
   exchange_messages<ZipEnc>("Compressed<Encrypted<Plain>>");
   exchange_messages<EncEnc>("Encrypted<Encrypted<Plain>>");
+  exchange_messages<Lz>("Lz<Plain>");
+  exchange_messages<Def>("Deflate<Plain>");
+  exchange_messages<EncLz>("Encrypted<Lz<Plain>>");
+  exchange_messages<EncDef>("Encrypted<Deflate<Plain>>");
+  exchange_messages<ZipLz>("Compressed<Lz<Plain>>");
 }
 
 TEST(StackNames) {
@@ -96,6 +106,16 @@ TEST(StackNames) {
   CommonSession &base = s;
   CHECK(base.stack_name() == "Encrypted<Compressed<Plain>>");
   CHECK(ZipEnc(std::move(y)).stack_name() == "Compressed<Encrypted<Plain>>");
+  auto [u, v] = socket_pair();
+  CHECK(EncLz(std::move(u)).stack_name() == "Encrypted<Lz<Plain>>");
+  CHECK(EncDef(std::move(v)).stack_name() == "Encrypted<Deflate<Plain>>");
+}
+
+TEST(CompressionLayersAreNotInterchangeable) {
+  Pair<Lz, Def> p;
+  CHECK(!p.ok_a);
+  CHECK(!p.ok_b);
+  CHECK(p.a.error() == Error::Protocol);
 }
 
 TEST(SessionsWorkThroughBaseReference) {
@@ -275,6 +295,26 @@ TEST(DecompressionBombIsRefused) {
   CHECK(!p.b.recv_frame(got));
   CHECK(p.b.error() == Error::Protocol);
   writer.join();
+}
+
+/// Sends a frame that decompresses to 150 KB through a 20 KB limit.
+template <typename S> static void refuses_bomb(const Bytes &bomb) {
+  Options o = test_options();
+  o.max_frame_size = 20000;
+  Pair<S> p(o);
+  CHECK(p.ok_a && p.ok_b);
+  CHECK(bomb.size() < 20000);
+  std::thread writer([&] { detail::write_frame(p.a.socket(), bomb); });
+  Bytes got;
+  CHECK(!p.b.recv_frame(got));
+  CHECK(p.b.error() == Error::Protocol);
+  writer.join();
+}
+
+TEST(LzAndDeflateBombsAreRefused) {
+  std::vector<uint8_t> zeros(150000, 0);
+  refuses_bomb<Lz>(lz4::compress(zeros));
+  refuses_bomb<Def>(deflate::compress(zeros));
 }
 
 TEST(WrongTypeKeepsConnectionOpen) {
