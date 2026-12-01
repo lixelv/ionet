@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(ionet VERSION 2.0.0 LANGUAGES CXX)
+project(ionet VERSION 2.1.0 LANGUAGES CXX)
 
 include(GNUInstallDirs)
 include(CMakePackageConfigHelpers)
@@ -63,7 +63,7 @@ if(PROJECT_IS_TOP_LEVEL)
 
   if(IONET_BUILD_TESTS)
     enable_testing()
-    foreach(name serialize crypto huffman session system)
+    foreach(name serialize crypto huffman lz4 deflate session system)
       add_executable(test_${name} tests/${name}_test.cpp)
       ionet_target_setup(test_${name})
       add_test(NAME ${name} COMMAND test_${name})

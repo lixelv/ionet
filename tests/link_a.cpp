@@ -3,5 +3,7 @@
 #include "ionet/ionet.hpp"
 
 size_t link_a_packed_size() {
-  return ionet::huffman::compress(ionet::serialize(std::string("aaaa"))).size();
+  auto data = ionet::serialize(std::string("aaaa"));
+  return ionet::huffman::compress(data).size() + ionet::lz4::compress(data).size() +
+         ionet::deflate::compress(data).size();
 }
