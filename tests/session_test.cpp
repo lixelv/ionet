@@ -375,4 +375,52 @@ TEST(SendToClosedPeerDoesNotRaiseSigpipe) {
   CHECK(!x.send_all(data.data(), data.size())); // process would die in v1
 }
 
+TEST(FailureInOneDirectionKeepsDescriptorOwned) {
+  auto [x, y] = socket_pair();
+  Options o = test_options();
+  Plain a(std::move(x), o), b(std::move(y), o);
+  std::thread t([&] { b.handshake_responder(); });
+  CHECK(a.handshake_initiator());
+  t.join();
+  int fd = a.socket().fd();
+  a.close();
+  a.close(); // idempotent
+  CHECK(!a.is_open());
+  CHECK(a.socket().fd() == fd);             // not closed: cannot be reused
+  CHECK(::fcntl(fd, F_GETFD) != -1);        // still owned by the session
+  std::string m;
+  CHECK(!b.recv(m)); // peer sees the shutdown
+}
+
+TEST(FullDuplexPeerDisconnectsMidStream) {
+  auto [x, y] = socket_pair();
+  Options o = test_options();
+  Plain a(std::move(x), o), b(std::move(y), o);
+  std::thread t([&] { b.handshake_responder(); });
+  CHECK(a.handshake_initiator());
+  t.join();
+
+  std::thread sender([&] {
+    std::string m(1000, 'x');
+    while (a.send(m)) {
+    }
+  });
+  std::thread receiver([&] {
+    std::string m;
+    a.recv(m); // fails when b closes
+  });
+  std::thread drain([&] {
+    std::string m;
+    for (int i = 0; i < 50; ++i) {
+      b.recv(m);
+    }
+    b.close();
+  });
+  drain.join();
+  receiver.join();
+  sender.join();
+  CHECK(!a.is_open());
+  CHECK(a.error() == Error::Closed);
+}
+
 TEST_MAIN()
